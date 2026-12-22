@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using System.Threading;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -53,6 +54,12 @@ namespace JulMar.Smpp.Utility {
 		public object EndInvoke(IAsyncResult result) {
 			AsynchCallResult asynchResult = (AsynchCallResult)result;
 			asynchResult.AsyncWaitHandle.WaitOne();
+
+			// Rethrow an exception captured on the worker thread - letting it escape
+			// DoInvoke would take down the whole process on newer .NET runtimes.
+			if (asynchResult.Exception != null)
+				throw asynchResult.Exception;
+
 			return asynchResult.ReturnValue;
 		}
 
@@ -88,6 +95,7 @@ namespace JulMar.Smpp.Utility {
 			private Delegate method_;
 			private ManualResetEvent completedEvent_ = new ManualResetEvent(false);
 			private object result_;
+			private Exception exception_;
 			private AsyncCallback asynchCallback_;
 			private ISynchronizeInvoke asynchCall_ = null;
 
@@ -148,6 +156,14 @@ namespace JulMar.Smpp.Utility {
 			}
 
 			/// <summary>
+			/// This returns the exception thrown by the invoked method (if any).
+			/// The exception is captured on the worker thread and rethrown by EndInvoke.
+			/// </summary>
+			public Exception Exception {
+				get { return exception_; }
+			}
+
+			/// <summary>
 			/// This returns the original asynch caller
 			/// </summary>
 			/// <value>Interface</value>
@@ -161,8 +177,22 @@ namespace JulMar.Smpp.Utility {
 			/// </summary>
 			/// <param name="state">State passed; not used</param>
 			public void DoInvoke(object state) {
-				// Get the result
-				result_ = method_.DynamicInvoke(args_);
+				try
+				{
+					// Get the result
+					result_ = method_.DynamicInvoke(args_);
+				}
+				catch (TargetInvocationException tie)
+				{
+					// Capture the original exception instead of letting it escape the
+					// thread pool thread - an unhandled exception there terminates the
+					// process. It is rethrown by EndInvoke.
+					exception_ = tie.InnerException ?? (Exception)tie;
+				}
+				catch (Exception ex)
+				{
+					exception_ = ex;
+				}
 
 				// Mark us as completed
 				hasCompleted_ = true;

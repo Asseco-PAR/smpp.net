@@ -382,16 +382,21 @@ namespace JulMar.Smpp.Utility
                 {
                     abort = true;
                 }
-
-                if (abort)
+                catch (ObjectDisposedException)
                 {
-                    try
-                    {
-                        sock_.Close();
-                    }
-                    catch (SocketException)
-                    {
-                    }
+                }
+
+                // Always release the underlying handle - Shutdown() alone keeps the
+                // socket open and leaks a handle on every graceful disconnect.
+                try
+                {
+                    sock_.Close();
+                }
+                catch (SocketException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
                 }
             }
 
@@ -450,6 +455,23 @@ namespace JulMar.Smpp.Utility
         }
 
         /// <summary>
+        /// Safely returns the remote endpoint for logging. In error handlers the socket
+        /// may already be disposed - accessing RemoteEndPoint then would throw an
+        /// unhandled ObjectDisposedException on the callback thread.
+        /// </summary>
+        private string SafeRemoteEndPoint()
+        {
+            try
+            {
+                return (sock_ != null && sock_.Connected) ? sock_.RemoteEndPoint.ToString() : "not connected";
+            }
+            catch
+            {
+                return "unknown";
+            }
+        }
+
+        /// <summary>
         /// Listening thread handler
         /// </summary>
         private void ListenThread()
@@ -502,12 +524,12 @@ namespace JulMar.Smpp.Utility
                     }
                     catch (Exception callbackEx)
                     {
-                        _logger.LogError(callbackEx, "Error in OnFailure callback during send for {RemoteEndPoint}", sock_.RemoteEndPoint);
+                        _logger.LogError(callbackEx, "Error in OnFailure callback during send for {RemoteEndPoint}", SafeRemoteEndPoint());
                     }
                 }
                 else
                 {
-                    _logger.LogError(ex, "Socket send failure for {RemoteEndPoint}", sock_.RemoteEndPoint);
+                    _logger.LogError(ex, "Socket send failure for {RemoteEndPoint}", SafeRemoteEndPoint());
                 }
             }
             finally
@@ -594,12 +616,12 @@ namespace JulMar.Smpp.Utility
                     }
                     catch (Exception callbackEx)
                     {
-                        _logger.LogError(callbackEx, "Error in OnFailure callback during send for {RemoteEndPoint}", sock_.RemoteEndPoint);
+                        _logger.LogError(callbackEx, "Error in OnFailure callback during send for {RemoteEndPoint}", SafeRemoteEndPoint());
                     }
                 }
                 else
                 {
-                    _logger.LogError(ex, "Socket send failure for {RemoteEndPoint}", sock_.RemoteEndPoint);
+                    _logger.LogError(ex, "Socket send failure for {RemoteEndPoint}", SafeRemoteEndPoint());
                 }
             }
         }
@@ -648,12 +670,12 @@ namespace JulMar.Smpp.Utility
                     }
                     catch (Exception callbackEx)
                     {
-                        _logger.LogError(callbackEx, "Error in OnFailure callback during send for {RemoteEndPoint}", sock_.RemoteEndPoint);
+                        _logger.LogError(callbackEx, "Error in OnFailure callback during send for {RemoteEndPoint}", SafeRemoteEndPoint());
                     }
                 }
                 else
                 {
-                    _logger.LogError(ex, "Socket send failure for {RemoteEndPoint}", sock_.RemoteEndPoint);
+                    _logger.LogError(ex, "Socket send failure for {RemoteEndPoint}", SafeRemoteEndPoint());
                 }
             }
         }
@@ -683,6 +705,24 @@ namespace JulMar.Smpp.Utility
                         }
                         catch { }
                     }
+
+                    // Remove the bytes consumed by the handlers and move any remaining
+                    // bytes to the front of the buffer. The peer is allowed to coalesce
+                    // multiple PDUs into a single TCP segment; dropping the unconsumed
+                    // bytes here would silently lose those PDUs.
+                    if (readEv.ConsumedBytes > 0)
+                    {
+                        if (readEv.ConsumedBytes >= usedSize_)
+                        {
+                            usedSize_ = 0;
+                        }
+                        else
+                        {
+                            usedSize_ -= readEv.ConsumedBytes;
+                            Array.Copy(data_, readEv.ConsumedBytes, data_, 0, usedSize_);
+                        }
+                    }
+
                     if (readEv.NextReadSize > 0)
                         this.PostReceive(readEv.NextReadSize, !readEv.AppendToBuffer);
                 }
@@ -765,12 +805,12 @@ namespace JulMar.Smpp.Utility
                     }
                     catch (Exception callbackEx)
                     {
-                        _logger.LogError(callbackEx, "Error in OnFailure callback during send for {RemoteEndPoint}", sock_.RemoteEndPoint);
+                        _logger.LogError(callbackEx, "Error in OnFailure callback during send for {RemoteEndPoint}", SafeRemoteEndPoint());
                     }
                 }
                 else
                 {
-                    _logger.LogError(ex, "Socket send failure for {RemoteEndPoint}", sock_.RemoteEndPoint);
+                    _logger.LogError(ex, "Socket send failure for {RemoteEndPoint}", SafeRemoteEndPoint());
                 }
             }
         }
@@ -844,6 +884,7 @@ namespace JulMar.Smpp.Utility
     {
         private bool append_ = false;
         private byte[] data_ = null;
+        private int consumedBytes_ = 0;
 
         internal ReadEventArgs(SocketClient sc, byte[] buffer, int bytesRead, int nextReadSize)
             : base(sc, nextReadSize)
@@ -886,6 +927,18 @@ namespace JulMar.Smpp.Utility
         {
             get { return append_; }
             set { append_ = value; }
+        }
+
+        /// <summary>
+        /// Number of bytes consumed from the beginning of the buffer by the receive
+        /// handlers. The socket layer removes these bytes (moving any remainder to the
+        /// front of the buffer) before posting the next receive. A value of 0 keeps
+        /// the legacy behavior (buffer retained or cleared based on AppendToBuffer).
+        /// </summary>
+        public int ConsumedBytes
+        {
+            get { return consumedBytes_; }
+            set { consumedBytes_ = (value > 0) ? value : 0; }
         }
     }
 
