@@ -112,7 +112,15 @@ namespace JulMar.Smpp.Utility {
 		/// <param name="stm">Byte stream</param>
 		public virtual void GetFromStream(SmppReader stm) {
 			tag_ = stm.ReadShort();
-			int length = stm.ReadShort();
+
+			// The length is an unsigned 16-bit value; reading it as a signed short
+			// would turn lengths above 32767 negative and corrupt the stream position.
+			int length = stm.ReadShort() & 0xFFFF;
+
+			// Guard against a length that would read past the end of the PDU/stream.
+			if (stm.Stream.Position + length > stm.Stream.Length)
+				throw new TlvException("Invalid Tlv length " + length.ToString() + " - exceeds available data.");
+
 			data_ = new SmppByteStream(stm.ReadBytes(length));
 		}
 

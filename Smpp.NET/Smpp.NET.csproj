@@ -10,8 +10,12 @@
 		<Company>Asseco Poland S.A.</Company>
 		<Authors>PAR</Authors>
 		<Description>Biblioteka do obsługi protokołu SMPP</Description>
+		<Version>1.2.2</Version>
 	</PropertyGroup>
 	<ItemGroup>
 		<PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="3.1.0" />
+	</ItemGroup>
+	<ItemGroup>
+		<InternalsVisibleTo Include="Smpp.NET.Tests" />
 	</ItemGroup>
 </Project>

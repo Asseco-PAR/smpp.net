@@ -41,7 +41,7 @@ namespace JulMar.Smpp.Esme
 		{
 			if (pdu.Status == StatusCodes.ESME_ROK)
 			{
-				this.session.CurrentState = new EsmeBoundTXSessionState(this.session);
+				this.session.CurrentState = new EsmeBoundRXSessionState(this.session);
 				this.session.FireEvent(EventType.Bound, new SmppEventArgs(this.session, pdu.OriginalRequest, pdu));
 			}
 		}
@@ -54,7 +54,7 @@ namespace JulMar.Smpp.Esme
 		{
 			if (pdu.Status == StatusCodes.ESME_ROK)
 			{
-				this.session.CurrentState = new EsmeBoundTXSessionState(this.session);
+				this.session.CurrentState = new EsmeBoundTRXSessionState(this.session);
 				this.session.FireEvent(EventType.Bound, new SmppEventArgs(this.session, pdu.OriginalRequest, pdu));
 			}
 		}

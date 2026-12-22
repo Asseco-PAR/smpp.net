@@ -278,12 +278,15 @@ namespace JulMar.Smpp.Pdu {
 			if (status < DeliveryStatus.DELIVERED || status > DeliveryStatus.REJECTED)
 				status = DeliveryStatus.UNKNOWN;
 
-			return String.Format(@"id:{0} sub:{1} dlvrd:{2} submit date:{3} done date:{4} stat:{5} err:{6} text:{3}",
+			if (msg == null)
+				msg = string.Empty;
+
+			return String.Format(@"id:{0} sub:{1} dlvrd:{2} submit date:{3} done date:{4} stat:{5} err:{6} text:{7}",
 					  messageId.PadRight(10).Substring(0, 10),
 					  sub.ToString().PadLeft(3, '0').Substring(0, 3),
 					  dlvrd.ToString().PadLeft(3, '0').Substring(0, 3),
-					  submitDate.ToString("yyMMddhhmm"),
-					  doneDate.ToString("yyMMddhhmm"),
+					  submitDate.ToString("yyMMddHHmm"),
+					  doneDate.ToString("yyMMddHHmm"),
 					  delStats[(int)status],
 					  errCode.ToString().PadRight(3).Substring(0, 3),
 					  msg.PadRight(20).Substring(0, 20));

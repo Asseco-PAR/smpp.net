@@ -40,36 +40,59 @@ namespace JulMar.Smpp
     /// </remarks>
     internal class EventType
     {
-        internal static readonly object Error = new object();
-        internal static readonly object SessionConnected = new object();
-        internal static readonly object SessionDisconnected = new object();
-        internal static readonly object PreProcessPdu = new object();
-        internal static readonly object PostProcessPdu = new object();
-        internal static readonly object ReceivedUnknownPdu = new object();
-        internal static readonly object UnBind = new object();
-        internal static readonly object UnBound = new object();
-        internal static readonly object Bind = new object();
-        internal static readonly object Bound = new object();
-        internal static readonly object SubmitSm = new object();
-        internal static readonly object SubmitSmMulti = new object();
-        internal static readonly object DataSm = new object();
-        internal static readonly object DeliverSm = new object();
-        internal static readonly object QuerySm = new object();
-        internal static readonly object CancelSm = new object();
-        internal static readonly object ReplaceSm = new object();
-        internal static readonly object BroadcastSm = new object();
-        internal static readonly object CancelBroadcastSm = new object();
-        internal static readonly object QueryBroadcastSm = new object();
-        internal static readonly object AddSub = new object();
-        internal static readonly object DelSub = new object();
-        internal static readonly object ModSub = new object();
-        internal static readonly object EnquireSub = new object();
-        internal static readonly object AddDl = new object();
-        internal static readonly object DelDl = new object();
-        internal static readonly object ModDl = new object();
-        internal static readonly object ListDls = new object();
-        internal static readonly object ViewDl = new object();
-        internal static readonly object AlertNotification = new object();
+        /// <summary>
+        /// Named key for an event type; the name shows up in diagnostics logging.
+        /// </summary>
+        private class NamedEvent
+        {
+            private readonly string name_;
+
+            public NamedEvent(string name)
+            {
+                name_ = name;
+            }
+
+            public override string ToString()
+            {
+                return name_;
+            }
+        }
+
+        private static object Named(string name)
+        {
+            return new NamedEvent(name);
+        }
+
+        internal static readonly object Error = Named("Error");
+        internal static readonly object SessionConnected = Named("SessionConnected");
+        internal static readonly object SessionDisconnected = Named("SessionDisconnected");
+        internal static readonly object PreProcessPdu = Named("PreProcessPdu");
+        internal static readonly object PostProcessPdu = Named("PostProcessPdu");
+        internal static readonly object ReceivedUnknownPdu = Named("ReceivedUnknownPdu");
+        internal static readonly object UnBind = Named("UnBind");
+        internal static readonly object UnBound = Named("UnBound");
+        internal static readonly object Bind = Named("Bind");
+        internal static readonly object Bound = Named("Bound");
+        internal static readonly object SubmitSm = Named("SubmitSm");
+        internal static readonly object SubmitSmMulti = Named("SubmitSmMulti");
+        internal static readonly object DataSm = Named("DataSm");
+        internal static readonly object DeliverSm = Named("DeliverSm");
+        internal static readonly object QuerySm = Named("QuerySm");
+        internal static readonly object CancelSm = Named("CancelSm");
+        internal static readonly object ReplaceSm = Named("ReplaceSm");
+        internal static readonly object BroadcastSm = Named("BroadcastSm");
+        internal static readonly object CancelBroadcastSm = Named("CancelBroadcastSm");
+        internal static readonly object QueryBroadcastSm = Named("QueryBroadcastSm");
+        internal static readonly object AddSub = Named("AddSub");
+        internal static readonly object DelSub = Named("DelSub");
+        internal static readonly object ModSub = Named("ModSub");
+        internal static readonly object EnquireSub = Named("EnquireSub");
+        internal static readonly object AddDl = Named("AddDl");
+        internal static readonly object DelDl = Named("DelDl");
+        internal static readonly object ModDl = Named("ModDl");
+        internal static readonly object ListDls = Named("ListDls");
+        internal static readonly object ViewDl = Named("ViewDl");
+        internal static readonly object AlertNotification = Named("AlertNotification");
     }
 
     /// <remarks>
@@ -460,101 +483,165 @@ namespace JulMar.Smpp
         /// <summary>
         /// This method is called when data is received from our socket.
         /// </summary>
+        /// <remarks>
+        /// The buffer may contain more than one PDU (the peer is free to coalesce multiple
+        /// PDUs into a single TCP segment). Every complete PDU found in the buffer is
+        /// processed; the number of bytes consumed is reported back via
+        /// <see cref="ReadEventArgs.ConsumedBytes"/> so the socket layer can keep the
+        /// remaining bytes for the next read instead of discarding them.
+        /// </remarks>
         /// <param name="sender">The socket which sent the data</param>
         /// <param name="args">Socket data</param>
         protected virtual void OnReceiveData(object sender, SocketEventArgs args)
         {
             SocketClient socket = (SocketClient)sender;
             ReadEventArgs re = (ReadEventArgs)args;
-            int packetLength = SmppPdu.REQUIRED_SIZE;
 
-            if (re.Length >= packetLength)
+            int consumed = FrameIncomingBuffer(re.Buffer, re.Length, pduBuffer => ProcessSinglePdu(pduBuffer, socket), out int nextReadSize);
+
+            re.ConsumedBytes = consumed;
+            re.AppendToBuffer = (re.Length - consumed) > 0;
+            re.NextReadSize = nextReadSize;
+        }
+
+        /// <summary>
+        /// Splits a raw receive buffer into individual PDUs and processes each of them.
+        /// </summary>
+        /// <param name="buffer">Buffer containing one or more (possibly partial) PDUs</param>
+        /// <param name="count">Number of valid bytes in <paramref name="buffer"/></param>
+        /// <param name="processPdu">Callback invoked with the exact bytes of each complete PDU</param>
+        /// <param name="nextReadSize">Number of bytes still needed to complete the next PDU</param>
+        /// <returns>Number of bytes consumed from the beginning of the buffer</returns>
+        internal int FrameIncomingBuffer(byte[] buffer, int count, Action<byte[]> processPdu, out int nextReadSize)
+        {
+            int offset = 0;
+            int needed = SmppPdu.REQUIRED_SIZE;
+
+            while (true)
             {
-                // Get the first DWORD from the buffer; this is the total size of the packet.
-                packetLength = BitConverter.ToInt32(new byte[] { re.Buffer[3], re.Buffer[2], re.Buffer[1], re.Buffer[0] }, 0);
-                _logger.LogDebug("Received raw SMPP data, length = {Length}, packetLength = {PacketLength}", re.Length, packetLength);
+                int available = count - offset;
+                if (available < SmppPdu.REQUIRED_SIZE)
+                {
+                    needed = SmppPdu.REQUIRED_SIZE - available;
+                    break;
+                }
 
-                if (re.Length >= packetLength)
+                // Get the DWORD at the current offset; this is the total size of the packet.
+                int packetLength = BitConverter.ToInt32(new byte[] { buffer[offset + 3], buffer[offset + 2], buffer[offset + 1], buffer[offset] }, 0);
+                _logger.LogDebug("Received raw SMPP data, length = {Length}, packetLength = {PacketLength}", count, packetLength);
+
+                if (packetLength < SmppPdu.REQUIRED_SIZE)
+                {
+                    // Garbage header - skip it and try to re-synchronize on the next bytes.
+                    _logger.LogWarning("Invalid PDU length {PacketLength} in incoming data - skipping {HeaderSize}-byte header", packetLength, SmppPdu.REQUIRED_SIZE);
+                    offset += SmppPdu.REQUIRED_SIZE;
+                    continue;
+                }
+
+                if (available < packetLength)
+                {
+                    // Incomplete PDU - wait for the missing bytes.
+                    needed = packetLength - available;
+                    break;
+                }
+
+                // Copy out exactly this PDU so the parser can never read past its
+                // declared command_length into the bytes of the next coalesced PDU.
+                byte[] pduBuffer = new byte[packetLength];
+                Array.Copy(buffer, offset, pduBuffer, 0, packetLength);
+
+                try
+                {
+                    processPdu(pduBuffer);
+                }
+                catch
+                {
+                    // Fatal error - the handler already closed the socket. Stop processing.
+                    nextReadSize = SmppPdu.REQUIRED_SIZE;
+                    return offset;
+                }
+
+                offset += packetLength;
+            }
+
+            nextReadSize = needed;
+            return offset;
+        }
+
+        /// <summary>
+        /// Parses and dispatches a single, complete PDU.
+        /// </summary>
+        /// <param name="pduBuffer">Buffer holding exactly one PDU (command_length bytes)</param>
+        /// <param name="socket">Socket the PDU arrived on (used to close it on fatal errors)</param>
+        private void ProcessSinglePdu(byte[] pduBuffer, SocketClient socket)
+        {
+            try
+            {
+                SmppPdu pdu = SmppPdu.Create(new SmppByteStream(pduBuffer));
+
+                _logger.LogDebug("Parsed PDU: cmdId={CommandId}, seq={Sequence}, status={Status}", pdu.CommandId, pdu.SequenceNumber, pdu.Status);
+
+                SmppPduReceivedEventArgs ea = new SmppPduReceivedEventArgs(this, pdu);
+                FireEvent(EventType.PreProcessPdu, ea);
+
+                PduSyncronizer sync = null;
+                if (pdu is SmppResponse)
+                {
+                    if ((sync = FindAndRemoveWaitingPdu(pdu.SequenceNumber)) != null)
+                    {
+                        ((SmppResponse)pdu).OriginalRequest = (SmppRequest)sync.PduRequest;
+                    }
+                    else
+                    {
+                        // Skip this PDU only; the remaining bytes of the receive buffer
+                        // are still processed by the framing loop.
+                        _logger.LogWarning("Received response PDU with no matching request. seq={Sequence}", pdu.SequenceNumber);
+                        return;
+                    }
+                }
+
+                if (!ea.Handled)
                 {
                     try
                     {
-                        // Have the entire buffer; parse it out.
-                        SmppPdu pdu = SmppPdu.Create(new SmppByteStream(re.Buffer));
-
-                        _logger.LogDebug("Parsed PDU: cmdId={CommandId}, seq={Sequence}, status={Status}", pdu.CommandId, pdu.SequenceNumber, pdu.Status);
-
-                        SmppPduReceivedEventArgs ea = new SmppPduReceivedEventArgs(this, pdu);
-                        FireEvent(EventType.PreProcessPdu, ea);
-
-                        PduSyncronizer sync = null;
-                        if (pdu is SmppResponse)
-                        {
-                            if ((sync = FindAndRemoveWaitingPdu(pdu.SequenceNumber)) != null)
-                            {
-                                ((SmppResponse)pdu).OriginalRequest = (SmppRequest)sync.PduRequest;
-                            }
-                            else
-                            {
-                                _logger.LogWarning("Received response PDU with no matching request. seq={Sequence}", pdu.SequenceNumber);
-                                re.AppendToBuffer = false;
-                                re.NextReadSize = SmppPdu.REQUIRED_SIZE;
-                                return;
-                            }
-                        }
-
-                        if (!ea.Handled)
-                        {
-                            try
-                            {
-                                ProcessPdu(pdu);
-                            }
-                            catch (InvalidSmppStateException ex)
-                            {
-                                _logger.LogWarning(ex, "Invalid SMPP state while processing PDU. cmdId={CommandId}, seq={Sequence}", pdu.CommandId, pdu.SequenceNumber);
-
-                                if (pdu.RequiresResponse)
-                                {
-                                    SendPdu(new generic_nack(StatusCodes.ESME_RINVCMDID, pdu.SequenceNumber));
-                                }
-                            }
-                        }
-
-                        if (sync != null)
-                        {
-                            sync.PduResponse = pdu;
-                        }
-
+                        ProcessPdu(pdu);
                     }
-                    catch (PduException pduex)
+                    catch (InvalidSmppStateException ex)
                     {
-                        SmppPdu pdu = (pduex.HasPDU) ? pduex.PDU : null;
+                        _logger.LogWarning(ex, "Invalid SMPP state while processing PDU. cmdId={CommandId}, seq={Sequence}", pdu.CommandId, pdu.SequenceNumber);
 
-                        _logger.LogError(pduex, "PDU parsing/validation error. HasPdu={HasPdu}, cmdId={CommandId}, seq={Sequence}", pduex.HasPDU, pdu?.CommandId, pdu?.SequenceNumber);
-
-                        if (pdu != null && pdu.RequiresResponse)
+                        if (pdu.RequiresResponse)
                         {
                             SendPdu(new generic_nack(StatusCodes.ESME_RINVCMDID, pdu.SequenceNumber));
                         }
-                        FireEvent(EventType.Error, new SmppErrorEventArgs(this, pduex, pdu));
                     }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Unexpected error while processing incoming SMPP data. Closing socket.");
+                }
 
-                        socket.Close(true);
-                        FireEvent(EventType.SessionDisconnected, new SmppDisconnectEventArgs(this, ex));
-                    }
-
-                    // Reset the buffer
-                    re.AppendToBuffer = false;
-                    re.NextReadSize = SmppPdu.REQUIRED_SIZE;
-                    return;
+                if (sync != null)
+                {
+                    sync.PduResponse = pdu;
                 }
             }
+            catch (PduException pduex)
+            {
+                SmppPdu pdu = (pduex.HasPDU) ? pduex.PDU : null;
 
-            // Wait for more data to show up on the socket.
-            re.AppendToBuffer = true;
-            re.NextReadSize = packetLength - re.Length;
+                _logger.LogError(pduex, "PDU parsing/validation error. HasPdu={HasPdu}, cmdId={CommandId}, seq={Sequence}", pduex.HasPDU, pdu?.CommandId, pdu?.SequenceNumber);
+
+                if (pdu != null && pdu.RequiresResponse)
+                {
+                    SendPdu(new generic_nack(StatusCodes.ESME_RINVCMDID, pdu.SequenceNumber));
+                }
+                FireEvent(EventType.Error, new SmppErrorEventArgs(this, pduex, pdu));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unexpected error while processing incoming SMPP data. Closing socket.");
+
+                socket.Close(true);
+                FireEvent(EventType.SessionDisconnected, new SmppDisconnectEventArgs(this, ex));
+                throw;
+            }
         }
 
         #endregion
@@ -800,13 +887,21 @@ namespace JulMar.Smpp
         }
 
         /// <summary>
+        /// Serializes access to the socket send path. The session may send PDUs from
+        /// multiple threads (e.g. submit_sm from the service thread and deliver_sm_resp
+        /// from the receive thread); without the lock a partial send of one PDU could
+        /// be interleaved with another PDU.
+        /// </summary>
+        private readonly object sendLock_ = new object();
+
+        /// <summary>
         /// This method sends a PDU on the socket session
         /// </summary>
         /// <param name="pdu"></param>
         /// <returns></returns>
         internal bool SendPdu(SmppPdu pdu)
         {
-            if (!sock_.IsConnected)
+            if (sock_ == null || !sock_.IsConnected)
             {
                 _logger.LogWarning("Attempt to send PDU when socket is not connected. cmdId={CommandId}, seq={Sequence}", pdu.CommandId, pdu.SequenceNumber);
                 return false;
@@ -823,16 +918,19 @@ namespace JulMar.Smpp
 
             try
             {
-                _logger.LogDebug("Sending PDU. cmdId={CommandId}, seq={Sequence}, status={Status}", pdu.CommandId, pdu.SequenceNumber, pdu.Status);
-
                 SmppByteStream bs = new SmppByteStream();
-                pdu.Serialize(new SmppWriter(bs, this.version_));
-                sock_.Send(bs.GetBuffer());
+                lock (sendLock_)
+                {
+                    pdu.Serialize(new SmppWriter(bs, this.version_));
+                    sock_.Send(bs.GetBuffer());
+                }
+
+                _logger.LogDebug("Sending PDU. cmdId={CommandId}, seq={Sequence}, status={Status}", pdu.CommandId, pdu.SequenceNumber, pdu.Status);
                 return true;
             }
             catch (System.Net.Sockets.SocketException ex)
             {
-                _logger.LogError(ex, "Socket error while sending PDU. cmdId={CommandId}, seq={Sequence}");
+                _logger.LogError(ex, "Socket error while sending PDU. cmdId={CommandId}, seq={Sequence}", pdu.CommandId, pdu.SequenceNumber);
 
                 sock_.Close(true);
                 FireEvent(EventType.SessionDisconnected, new SmppDisconnectEventArgs(this, ex));
@@ -845,7 +943,8 @@ namespace JulMar.Smpp
         /// </summary>
         public virtual void Close()
         {
-            sock_.Close();
+            if (sock_ != null)
+                sock_.Close();
             FireEvent(EventType.SessionDisconnected, new SmppEventArgs(this));
         }
 
@@ -864,8 +963,11 @@ namespace JulMar.Smpp
                 {
                     evt(this, ea);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    // Never let a handler exception break the session, but do not
+                    // swallow it silently either - log it for diagnostics.
+                    _logger.LogError(ex, "Unhandled exception in event handler for event {EventType}", eventType);
                 }
                 return true;
             }

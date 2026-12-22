@@ -1,7 +1,9 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Text;
 using System.IO;
+using System.Threading;
 using JulMar.Smpp.Utility;
 
 namespace JulMar.Smpp.Pdu {
@@ -52,11 +54,11 @@ namespace JulMar.Smpp.Pdu {
 		private int sequenceNumber_ = 0;
 		private ArrayList optionalParameters_ = ArrayList.Synchronized(new ArrayList());
 
-		/// <summary> 
+		/// <summary>
 		/// This is counter of sequence numbers. Each time a PDU header is sent,
 		/// this counter is incremented and used as the next sequence number for that PDU.
 		/// </summary>
-		private static int nextSeqNumber_ = 1;
+		private static int nextSeqNumber_ = 0;
 
 		/// <summary>
 		/// Default Constructor
@@ -181,11 +183,21 @@ namespace JulMar.Smpp.Pdu {
         /// </summary>
         public void AddVendorSpecificElements(params TlvParameter[] arrTlv) {
             // Skip any TLV that is not in the correct range (0x1400 - 0x3FF)
+            List<TlvParameter> validTlvs = null;
             foreach (TlvParameter tlvParm in arrTlv)
             {
-                if((tlvParm.Tag >= 0x1400) && (tlvParm.Tag <= 0x3FFF))
-                    optionalParameters_.AddRange(arrTlv);
+                if ((tlvParm.Tag >= 0x1400) && (tlvParm.Tag <= 0x3FFF))
+                {
+                    if (validTlvs == null)
+                        validTlvs = new List<TlvParameter>();
+                    validTlvs.Add(tlvParm);
+                }
             }
+
+            // Add the filtered TLVs exactly once (adding the whole array per match
+            // would duplicate every TLV after the first one).
+            if (validTlvs != null)
+                optionalParameters_.AddRange(validTlvs);
         }
 
 		/// <summary> 
@@ -260,8 +272,11 @@ namespace JulMar.Smpp.Pdu {
 					this.GetFromStream(stm);
 					state_ |= PduStatus.validBody;
 
-					// Read any optional parameters that are present.
-					while (!((SmppByteStream)stm.Stream).EOS) {
+					// Read any optional parameters that are present. The loop is bounded
+					// by the declared command_length - the receive buffer may contain the
+					// next coalesced PDU right after this one and its header bytes must
+					// never be interpreted as TLVs of this PDU.
+					while (((SmppByteStream)stm.Stream).Position < length_) {
 						TlvParameter tlv = new TlvParameter();
 
 						try {
@@ -350,6 +365,10 @@ namespace JulMar.Smpp.Pdu {
 			int length = reader.ReadInt32();
 			int id = reader.ReadInt32();
 
+			// A PDU header can never be smaller than the 16-byte SMPP header.
+			if (length < REQUIRED_SIZE)
+				throw new PduException(null, "Invalid PDU length " + length.ToString() + " in incoming data.");
+
 			// If we don't have the entire message yet, then throw an exception.
 			if (buffer.Length < length)
 				throw new IncompletePduException();
@@ -373,7 +392,10 @@ namespace JulMar.Smpp.Pdu {
 		/// Returns the next sequence number to assign to a PDU header.
 		/// </summary>
 		public static int GetNextSequenceNumber() {
-			return nextSeqNumber_++;
+			// Interlocked - requests may be sent from multiple threads and duplicate
+			// sequence numbers would break request/response correlation (and cause
+			// an exception when registering the pending request).
+			return Interlocked.Increment(ref nextSeqNumber_);
 		}
 
 		/// <summary>
